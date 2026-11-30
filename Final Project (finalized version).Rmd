@@ -1,0 +1,1203 @@
+---
+title: "ACCT3112 Group Project"
+subtitle: "Topic: Internal Control Weaknesses, Restatements, and Financial Reporting Outcomes"
+author: |
+  | Chow Yat Chi (UID: 3036240101)
+  | Chung Chi Fung (UID: 3036239542)
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: false
+    keep_tex: true
+    extra_dependencies: ["placeins", "pdflscape", "booktabs", "longtable"]
+urlcolor: 'blue'
+fontsize: 12pt
+header-includes:
+  - \makeatletter
+  - \setlength{\@fptop}{0pt}
+  - \setlength{\@fpbot}{0pt plus 1fil}
+  - \makeatother
+---
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(collapse = TRUE, message = FALSE, warning = FALSE, echo = FALSE)
+library(tidyverse)
+library(lubridate)
+library(knitr)
+library(stargazer)
+library(sandwich)
+library(DBI)
+library(RPostgres)
+library(dbplyr)
+library(kableExtra)
+```
+
+```{r connect, eval=FALSE, include=FALSE}
+wrds <- dbConnect(
+  Postgres(),
+  host = "wrds-pgdata.wharton.upenn.edu",
+  port = 9737, dbname = "wrds",
+  user = "",
+  password = "",
+  sslmode = "require"
+)
+```
+
+```{r, eval=FALSE, include=FALSE}
+sox404 <- wrds %>%
+  tbl(in_schema("audit_audit_comp", "feed11_sox_404_internal_controls")) %>%
+  filter(fye_ic_op >= "2004-01-01", fye_ic_op <= "2025-12-31") %>%
+  select(company_fkey, file_date, fye_ic_op, sig_date_ic_op,
+         count_weak, ic_is_effective, combined_ic_op, auditor_fkey, op_aud_name) %>%
+  collect()
+saveRDS(sox404, "sox404.rds")
+```
+
+
+```{r, eval=FALSE, include=FALSE}
+restatements <- wrds %>%
+  tbl(in_schema("audit_audit_comp", "feed39_financial_restatements")) %>%
+  filter(file_date >= as.Date("2004-01-01")) %>%
+  select(company_fkey, file_date, restatement_type, res_fraud, res_begin_date,
+         res_end_date, change_cum_net_income, restated_cum_net_income) %>%
+  collect()
+saveRDS(restatements, "restatements.rds")
+```
+
+```{r, eval=FALSE, include=FALSE}
+comp <- wrds %>%
+  tbl(in_schema("comp", "funda")) %>%
+  filter(fyear >= 2004, fyear <= 2025, indfmt == "INDL", datafmt == "STD",
+         consol == "C", popsrc == "D") %>%
+  select(gvkey, cik, cusip, conm, datadate, fyear, fyr, sich,
+         at, sale, rect, ppegt, ppent, ib, oancf, ceq, dltt, dlc, csho, prcc_f,
+         capx, xsga, au, costat, act, cogs, dp, lct) %>%
+  collect()
+saveRDS(comp, "comp.rds")
+```
+
+
+```{r pull_comp_crsp, eval=FALSE, include=FALSE}
+stock_price <- wrds %>%
+  tbl(in_schema("crsp", "msf")) %>%
+  filter(date >= as.Date("2004-01-01"), date <= as.Date("2025-12-31")) %>%
+  select(permno, date, prc) %>%
+  collect()
+saveRDS(stock_price, "stock_price.rds")
+```
+
+
+```{r, eval=FALSE, include=FALSE}
+ccm <- wrds %>%
+  tbl(in_schema("crsp", "ccmxpf_lnkhist")) %>%
+  filter(linktype %in% c("LC", "LU"), linkprim %in% c("P", "C")) %>%
+  rename(permno = lpermno) %>%
+  select(gvkey, permno, linkdt, linkenddt) %>%
+  collect()
+saveRDS(ccm, "link.table0425.rds")
+```
+
+```{r, eval=FALSE, include=FALSE}
+ibes <- wrds %>%
+  tbl(in_schema("ibes", "statsum_epsus")) %>%
+  filter(fpedats >= as.Date("2004-01-01"), fpedats <= as.Date("2025-12-31"),
+         fiscalp == "ANN", usfirm == 1) %>%
+  select(cusip, ticker, oftic, cname, fpedats, statpers, fiscalp, meanest, medest,
+         stdev, numest, actual, anndats_act, usfirm) %>%
+  collect()
+saveRDS(ibes, "ibes.rds")
+```
+
+
+```{r, eval=FALSE, include=FALSE}
+link <- wrds %>%
+  tbl(in_schema("wrdsapps", "ibcrsphist")) %>%
+  filter(score <= 1) %>%
+  select(ticker, permno, sdate, edate, score) %>%
+  collect()
+saveRDS(link, "link.rds")
+```
+
+
+```{r, eval=FALSE, include=FALSE}
+adj <- dbGetQuery(wrds, "SELECT ticker, spdates, adj FROM ibes.adj")
+saveRDS(adj, "adj.rds")
+```
+
+```{r load}
+compustat_raw <- readRDS("comp.rds")
+restatement   <- readRDS("restatements.rds")
+sox404        <- readRDS("sox404.rds")
+ibes          <- readRDS("ibes.rds")
+link          <- readRDS("link.rds")
+ccm           <- readRDS("link.table0425.rds")
+adj           <- readRDS("adj.rds")
+stock_price   <- readRDS("stock_price.rds") %>% select(permno, date, prc)
+```
+
+```{r helpers}
+# These are small helper functions that save us repeating the same cleaning steps throughout the report.
+
+# winsor: winsorize both tails at 1%/99%
+winsor <- function(x, p = 0.01) {
+  x <- as.numeric(x)
+  ok <- is.finite(x)
+  if (sum(ok) < 20) return(x)
+  lo <- quantile(x[ok], p)
+  hi <- quantile(x[ok], 1 - p)
+  x[ok] <- pmin(pmax(x[ok], lo), hi)
+  x
+}
+
+# winsor_pos: cap only positive values at 99th percentile, which is important for the count of Internal Control Weakness
+winsor_pos <- function(x, p = 0.99) {
+  x <- as.numeric(x)
+  pos <- is.finite(x) & x > 0
+  if (sum(pos) < 20) return(x)
+  x[pos] <- pmin(x[pos], quantile(x[pos], p))
+  x
+}
+
+# Compustat fiscal year: Jan-May year-end would be defined as previous year
+fy_from_date <- function(d) year(d) - if_else(month(d) <= 5, 1, 0)
+
+# pad CIK to 10 digits for matching
+normalize_cik <- function(x) {
+  if (is.numeric(x)) x <- format(x, scientific = FALSE, trim = TRUE)
+  x %>% as.character() %>% str_remove_all("[^0-9]") %>% str_pad(10, "left", "0") %>% na_if("0000000000")
+}
+
+# lag a variable only if the previous row is the previous year
+lag1 <- function(x, yr) ifelse(yr - lag(yr) == 1, lag(x), NA)
+
+# calculate firm-clustered standard errors using sandwich
+cl_se <- function(m, data, cluster = "gvkey") {
+  kept <- match(rownames(model.frame(m)), rownames(data))
+  sqrt(diag(vcovCL(m, cluster = data[[cluster]][kept])))
+}
+```
+
+```{r prep_comp}
+# This is where the Compustat data are cleaned and the main accounting variables are prepared. We standardise company identifiers, remove duplicate firm-years, exclude financial firms and utilities, and create lagged accounting figures only when the previous observation is actually the previous fiscal year.
+
+# We then restrict the sample to the study period, apply the asset threshold, and calculate the scaled variables and controls used in the accrual and regression analyses.
+
+n_raw <- nrow(compustat_raw)
+
+comp <- compustat_raw %>%
+  mutate(
+    gvkey = str_trim(as.character(gvkey)),
+    cik10 = normalize_cik(cik),
+    fyear = as.integer(fyear),
+    sic4  = suppressWarnings(as.integer(sich)),
+    sic2  = if_else(is.na(sic4), NA_character_, sprintf("%02d", sic4 %/% 100))
+  ) %>%
+  arrange(gvkey, fyear) %>%
+  distinct(gvkey, fyear, .keep_all = TRUE)
+
+# first use sic4 as IDs for the industries, then drop financials and utilities
+comp_ind <- comp %>%
+  filter(!is.na(sic4), !between(sic4, 4900, 4999), !between(sic4, 6000, 6999))
+n_ind <- nrow(comp_ind)
+
+# then lag the variables carefully (only if last year really exists)
+lag_vars <- c("at", "sale", "rect", "cogs", "act", "ppent", "dp", "xsga", "dltt", "dlc", "lct")
+
+# finally calculate total accruals and the Jones inputs, and winsorize
+comp_vars <- comp_ind %>%
+  group_by(gvkey) %>%
+  mutate(across(all_of(lag_vars), ~ lag1(.x, fyear), .names = "{.col}_lag")) %>%
+  ungroup() %>%
+  filter(fyear >= 2005, fyear <= 2024, at > 0, !is.na(at_lag), at_lag >= 1) %>%
+  mutate(
+    tac          = (ib - oancf) / at_lag,
+    inv_at       = 1 / at_lag,
+    drev_rec     = ((sale - sale_lag) - (rect - rect_lag)) / at_lag,
+    ppe          = ppegt / at_lag,
+    log_at       = log(at),
+    leverage     = (coalesce(dltt, 0) + coalesce(dlc, 0)) / at,
+    sales_growth = if_else(sale_lag > 0, (sale - sale_lag) / sale_lag, NA_real_),
+    loss         = as.integer(ib < 0)
+  ) %>%
+  mutate(across(c(tac, inv_at, drev_rec, ppe), ~ if_else(is.finite(.x), .x, NA_real_))) %>%
+  mutate(across(c(tac, inv_at, drev_rec, ppe, leverage, sales_growth), winsor))
+
+n_floor <- nrow(comp_vars)
+```
+
+```{r prep_da}
+# Here we are estimating discretionary accruals using the Modified Jones model. The function runs a separate regression for each industry-year group, provided there are at least 20 usable firms, and takes the residual as the discretionary-accrual estimate.
+
+# The residual captures the part of accruals not explained by the model; We also create its absolute value and winsorize both measures to reduce the influence of extreme observations.
+
+# Modified Jones by industry-year (need >= 20 firms to prevent noisy regression)
+jones_da <- function(d) {
+  ok <- complete.cases(d[, c("tac", "inv_at", "drev_rec", "ppe")])
+  out <- rep(NA_real_, nrow(d))
+  if (sum(ok) >= 20) {
+    fit <- lm(tac ~ 0 + inv_at + drev_rec + ppe, data = d[ok, ])
+    out[ok] <- resid(fit)
+  }
+  out
+}
+
+# then take the residual as discretionary accruals and winsorize
+comp_vars <- comp_vars %>%
+  group_by(sic2, fyear) %>%
+  mutate(da_raw = jones_da(pick(tac, inv_at, drev_rec, ppe))) %>%
+  ungroup() %>%
+  mutate(
+    da     = winsor(da_raw),
+    abs_da = winsor(abs(da_raw))
+  )
+```
+
+```{r prep_aa}
+# This chunk prepares the Audit Analytics measures. For internal control weaknesses, we keep the latest SOX 404 filing for each company-year and record the weakness count and auditor indicator.
+
+# We also create a reusable function to summarise restatements by company and fiscal year, including their net-income effects. Running it with two different filters gives us the main financial-restatement measure and a broader version for robustness testing.
+
+# for ICW, we keep the latest filing if there are multiple
+icw_fy <- sox404 %>%
+  mutate(
+    cik10 = normalize_cik(company_fkey),
+    fyear = as.integer(fy_from_date(fye_ic_op))
+  ) %>%
+  filter(!is.na(cik10), !is.na(fyear), !is.na(file_date)) %>%
+  arrange(cik10, fyear, desc(file_date), desc(count_weak)) %>%
+  distinct(cik10, fyear, .keep_all = TRUE) %>%
+  transmute(
+    cik10, fyear,
+    icw_count = as.numeric(count_weak),
+    big4 = if_else(is.na(auditor_fkey), NA_integer_, as.integer(auditor_fkey %in% 1:4))
+  )
+
+# for restatements we sum up the absolute effect by firm-year
+make_rest <- function(type_regex) {
+  restatement %>%
+    mutate(
+      cik10 = normalize_cik(company_fkey),
+      fyear = as.integer(fy_from_date(res_end_date))
+    ) %>%
+    filter(!is.na(cik10), !is.na(fyear), str_detect(restatement_type, type_regex)) %>%
+    distinct(cik10, fyear, res_begin_date, res_end_date, restatement_type, change_cum_net_income) %>%
+    summarise(
+      n_rest = n(),
+      rest_effect = if (all(is.na(change_cum_net_income))) NA_real_ else sum(abs(change_cum_net_income), na.rm = TRUE) / 1e6,
+      .by = c(cik10, fyear)
+    )
+}
+
+rest_fy     <- make_rest("^Restatement - Financial$")
+rest_fy_all <- make_rest("^Restatement")
+```
+
+```{r prep_panel}
+# In this chunk we are bringing the accounting data together with the SOX 404 and restatement information. The SOX 404 match is an inner join, so the main panel contains only firm-years with a report; restatement information is added where available.
+
+# We then create the restatement indicator and scaled magnitude, cap the positive ICW and restatement values, and add squared terms so we can test whether the relationships are non-linear. The final part builds the eight components of the Beneish M-score and combines them into the score.
+
+# must have a SOX 404 report (inner join), restatements are optional (left join)
+panel <- comp_vars %>%
+  inner_join(icw_fy, by = c("cik10", "fyear")) %>%
+  left_join(rest_fy, by = c("cik10", "fyear")) %>%
+  left_join(
+    rename(rest_fy_all, n_rest_all = n_rest, rest_effect_all = rest_effect),
+    by = c("cik10", "fyear")
+  )
+
+n_404 <- nrow(panel)
+
+# then make the restatement magnitude and the squared terms for the non-linear models
+panel <- panel %>%
+  mutate(
+    rest_flag = as.integer(!is.na(n_rest)),
+    rest_mag_raw = case_when(
+      is.na(n_rest) ~ 0,
+      is.na(rest_effect) ~ NA_real_,
+      TRUE ~ rest_effect / at_lag
+    ),
+    icw_count = winsor_pos(icw_count),
+    rest_mag = winsor_pos(rest_mag_raw),
+    rest_mag_all = winsor_pos(case_when(
+      is.na(n_rest_all) ~ 0,
+      is.na(rest_effect_all) ~ NA_real_,
+      TRUE ~ rest_effect_all / at_lag
+    )),
+    icw_sq = icw_count^2,
+    rest_sq = rest_mag^2
+  )
+
+# also calculate the Beneish components here
+panel <- panel %>%
+  mutate(
+    dsri = (rect / sale) / (rect_lag / sale_lag),
+    gmi  = ((sale_lag - cogs_lag) / sale_lag) / ((sale - cogs) / sale),
+    aqi  = (1 - (act + ppent) / at) / (1 - (act_lag + ppent_lag) / at_lag),
+    sgi  = sale / sale_lag,
+    depi = (dp_lag / (dp_lag + ppent_lag)) / (dp / (dp + ppent)),
+    sgai = (xsga / sale) / (xsga_lag / sale_lag),
+    lvgi = ((dltt + lct) / at) / ((dltt_lag + lct_lag) / at_lag),
+    tata = (ib - oancf) / at
+  ) %>%
+  mutate(across(c(dsri, gmi, aqi, sgi, depi, sgai, lvgi, tata), ~ if_else(is.finite(.x), .x, NA_real_))) %>%
+  mutate(across(c(dsri, gmi, aqi, sgi, depi, sgai, lvgi, tata), winsor)) %>%
+  mutate(
+    m_score = -4.84 + 0.920*dsri + 0.528*gmi + 0.404*aqi + 0.892*sgi +
+              0.115*depi - 0.172*sgai + 4.679*tata - 0.327*lvgi
+  )
+```
+
+```{r prep_forecast}
+# This chunk prepares the analyst consensus before linking it to stock prices. We keep observations with at least two analysts and the information needed to compare forecasts with actual EPS, and make sure the consensus date is no later than the actual earnings announcement.
+
+# When several consensus observations exist for the same ticker and fiscal period, We keep the latest one available before the announcement.
+
+fc <- ibes %>%
+  mutate(across(c(fpedats, statpers, anndats_act), as.Date)) %>%
+  filter(numest >= 2, !is.na(actual), !is.na(meanest), !is.na(stdev),
+         !is.na(anndats_act), !is.na(fpedats), statpers <= anndats_act) %>%
+  arrange(ticker, fpedats, desc(statpers)) %>%
+  distinct(ticker, fpedats, .keep_all = TRUE)
+```
+
+
+```{r prep_forecast2}
+# In this chunk we are connecting each I/B/E/S forecast to its CRSP security using the historical ticker link. The date conditions make sure the link was valid when the consensus was recorded.
+
+# We also prepare a clean stock-price lookup table, removing missing prices and duplicate security-date records, ready for the next matching step.
+
+# matching the forecasts to CRSP using the link table
+fc <- fc %>%
+  inner_join(
+    mutate(link, sdate = as.Date(sdate), edate = as.Date(edate)),
+    by = "ticker"
+  ) %>%
+  filter(statpers >= sdate, statpers <= edate, !is.na(permno)) %>%
+  arrange(ticker, fpedats, score, desc(sdate)) %>%
+  distinct(ticker, fpedats, .keep_all = TRUE) %>%
+  mutate(permno = as.integer(permno))
+
+# keep the best match if there are multiple
+crsp_price_lookup <- stock_price %>%
+  mutate(date = as.Date(date), permno = as.integer(permno)) %>%
+  filter(!is.na(prc)) %>%
+  distinct(permno, date, .keep_all = TRUE)
+```
+
+
+```{r}
+# This chunk adds the share price and split-adjustment factor to each analyst consensus. We use the closest available earlier price and adjustment factor, then calculate forecast error and dispersion scaled by share price.
+
+# We also record the forecast horizon, analyst coverage, and fiscal year so the analyst measures can be matched to the company-year panel.
+
+# get the stock price around the forecast date and the split adjustment
+adj_t <- adj %>%
+  mutate(spdates = as.Date(spdates)) %>%
+  filter(!is.na(ticker), !is.na(spdates), !is.na(adj)) %>%
+  distinct(ticker, spdates, .keep_all = TRUE) %>%
+  select(ticker, spdates, adj)
+
+# then calculate forecast error and dispersion (both scaled by price)
+fc <- fc %>%
+  left_join(crsp_price_lookup, by = join_by(permno, closest(statpers >= date))) %>%
+  left_join(adj_t, by = join_by(ticker, closest(statpers >= spdates))) %>%
+  mutate(
+    price = if_else(!is.na(date) & as.numeric(statpers - date) <= 100, abs(prc), NA_real_),
+    adj = coalesce(as.numeric(adj), 1),
+    fe_raw = if_else(!is.na(price) & price >= 1, abs((actual - meanest) * adj) / price, NA_real_),
+    disp_raw = if_else(!is.na(price) & price >= 1, (stdev * adj) / price, NA_real_),
+    horizon = as.numeric(anndats_act - statpers),
+    ln_numest = log(numest),
+    fyear = as.integer(fy_from_date(fpedats))
+  )
+```
+
+
+```{r}
+# Here we are using the CRSP–Compustat link history to connect the forecast observations to Compustat companies. The fiscal period must fall within the link’s valid dates, and we keep one latest forecast record for each company-year.
+
+# The final selection leaves just the analyst variables needed for the main panel and regression analysis.
+
+ccm_t <- ccm %>%
+  mutate(
+    gvkey = str_trim(as.character(gvkey)),
+    permno = as.integer(permno),
+    linkdt = as.Date(linkdt),
+    linkenddt = coalesce(as.Date(linkenddt), as.Date("2099-12-31"))
+  )
+
+fc <- fc %>%
+  inner_join(ccm_t, by = "permno") %>%
+  filter(fpedats >= linkdt, fpedats <= linkenddt) %>%
+  arrange(gvkey, fyear, desc(fpedats), desc(statpers)) %>%
+  distinct(gvkey, fyear, .keep_all = TRUE) %>%
+  select(gvkey, fyear, fe_raw, disp_raw, horizon, ln_numest)
+```
+
+
+```{r}
+# This chunk adds the analyst measures to the main firm-year panel. Forecast error and forecast dispersion are winsorized to limit the effect of unusually extreme values.
+
+# Using a left join keeps the full SOX 404 panel, even for firms that do not have a usable analyst forecast observation.
+
+panel <- panel %>%
+  left_join(fc, by = c("gvkey", "fyear")) %>%
+  mutate(
+    forecast_error = winsor(fe_raw),
+    dispersion = winsor(disp_raw)
+  )
+```
+
+```{r prep_samples}
+# Here we are defining which control variables belong in each analysis and creating the three regression samples. Each sample keeps only observations with the outcome, explanatory variables, controls, and industry information required for that particular model.
+
+# The samples differ because not every firm-year has all the information needed for discretionary accruals, the M-score, and analyst forecasts.
+
+# making the three regression samples
+ctrl_da <- c("log_at", "leverage", "sales_growth", "big4")
+ctrl_ms <- c("log_at", "leverage", "big4")
+ctrl_af <- c("log_at", "leverage", "sales_growth", "big4", "loss", "ln_numest")
+
+# just drop rows that are missing the variables we need for each model
+complete_on <- function(d, v) d %>% filter(if_all(all_of(v), ~ !is.na(.x)), !is.na(sic2))
+
+da_data <- complete_on(panel, c("abs_da", "icw_count", "rest_mag", ctrl_da))
+ms_data <- complete_on(panel, c("m_score", "icw_count", "rest_mag", ctrl_ms))
+af_data <- complete_on(panel, c("forecast_error", "dispersion", "icw_count", "rest_mag", ctrl_af))
+```
+
+
+```{r}
+# This chunk builds a simple sample-selection table. It brings together the observation counts recorded at each filtering stage and the final sample sizes for the three research analyses.
+
+# The goal is to make it clear how the original Compustat data become the smaller samples used in the regressions.
+
+# counting how many observations we lose at each step (for the sample selection table)
+samp <- tibble(
+  Step = c(
+    "Compustat firm-years, fiscal 2004-2025",
+    "After excluding financials, utilities and missing SIC",
+    "After requiring fiscal 2005-2024 and prior-year assets of at least US$1 million",
+    "After keeping firms with a SOX 404 report",
+    "Discretionary accruals sample (RQ1, RQ2)",
+    "Beneish M-score sample",
+    "Analyst forecast sample (RQ3)"
+  ),
+  N = c(n_raw, n_ind, n_floor, n_404, nrow(da_data), nrow(ms_data), nrow(af_data))
+)
+```
+
+\newpage
+
+\tableofcontents
+
+\newpage
+
+# 1. Introduction
+
+In this study, we consider the associations among internal control weaknesses (ICWs), financial restatements, and financial reporting consequences using data from U.S. companies from 2005 to 2024. A material internal control weakness is described as a lack in internal control over financial reporting of a firm, which can lead to material misstatements in the financial reports of the company, as required by Section 404 of the Sarbanes-Oxley Act (SOX). Financial restatements refer to the situation where a firm makes changes to its previously prepared financial statements. Each signals poorer financial reporting quality, which holds significant importance for investors, analysts, auditors, and regulators.
+
+Two related dependent variables, namely, earnings quality and analyst forecast characteristics are considered. Discretionary accruals and Beneish M-score represent earnings quality, representing the quality of earnings in terms of its ability to measure economic performance. Analyst forecast characteristics include measures of accuracy and dispersion of earnings forecast made by analysts. Previous studies done by Doyle, Ge, & McVay (2007), Ashbaugh-Skaife et al. (2008), and Chan, Farrell, & Lee (2008) have shown the existence of an association between poor internal controls and low accrual quality. Despite existing literature on the issue, there are some uncertainties about whether this relationship is linear or nonlinear and about the effect of weak controls and restatements on characteristics of analyst forecast. This study attempts to answer these questions using a large sample of US firms for the period of 2005-2024.
+
+# 2. Objective and Hypotheses
+
+***Central research question: Do firms with more material internal control weaknesses or larger financial restatements engage in more earnings management, and do analysts find it harder to forecast their earnings?***
+
+The questions and hypotheses are:
+
+***Research Question 1: Is the number of material internal control weaknesses associated with more earnings management, and is the relationship non-linear?*** 
+
+- **H1:** ICW count is positively associated with absolute discretionary accruals (and with the Beneish M-score), and the relationship is non-linear.
+
+***Research Question 2: Is restatement magnitude associated with more earnings management, and is the relationship non-linear?*** 
+
+- **H2:** Restatement magnitude is positively associated with absolute discretionary accruals (and with the Beneish M-score), and the relationship is non-linear.
+
+\newpage
+
+***Research Question 3: Are ICW and restatements associated with less favorable analyst forecast properties?*** 
+
+- **H3:** ICW count is positively associated with forecast error and forecast dispersion, non-linearly. 
+
+- **H4:** Restatement magnitude is positively associated with forecast error and forecast dispersion, non-linearly.
+
+The lack of strong internal controls provides scope for errors that may be either intentional or unintentional, and restatements indicate the inherent untrustworthiness of the figures presented. This increases the degree of information uncertainty, and this will increase the likelihood of earnings management and make earnings forecasting difficult for analysts. Non-linearity is introduced into the model by allowing the effect of an additional weakness in the control system to decline beyond a point where the level of control weaknesses becomes extremely severe. No sign is assigned to the squared term, as it becomes negative when the effect declines, and positive when the effect increases. The forecast error is measured as the absolute value of the difference between the actual EPS and the average forecast, divided by price. We define dispersion as the standard deviation of forecasts, scaled by price.
+
+# 3. Methodology
+
+## 3.1 Data sources
+
+- **Audit Analytics**: SOX 404 internal control reports and financial restatements
+
+- **Compustat**: financial statement data
+
+- **CRSP**: stock prices and the CRSP/Compustat link table
+
+- **I/B/E/S**: analyst forecasts and split-adjustment factors
+
+All data were downloaded from Wharton Research Data Services (WRDS). Audit Analytics records are matched to Compustat by the 10-digit CIK, I/B/E/S forecasts to CRSP through the WRDS I/B/E/S-CRSP link, and CRSP to Compustat through the CRSP/Compustat Merged link table.
+
+## 3.2 Sample selection
+
+The sample covers the period from 2005 to 2024. The starting year is set at 2005 because the accrual models require prior-year asset information, while Compustat data are available from 2004. Financial firms (SIC 6000–6999) and utilities (SIC 4900–4999) are excluded because their accrual-generating processes differ from those of industrial firms, making direct comparisons less meaningful. To avoid extreme ratios driven by unusually small denominators, firm-year observations must have prior-year total assets of at least US$1 million.
+
+**Table 3** summarizes the sample construction, with the analysis focusing on records classified as 'Restatement - Financial', which capture restatements involving corrections to previously reported financial information. 'Out of Period Adjustment' records are excluded because they generally involve corrections to errors in the current reporting period without requiring the restatement of previously issued financial statements. FIN 48, which addresses the accounting treatment of uncertain income tax positions, and SAB 108, which provides guidance on quantifying financial statement misstatements, are retained and examined separately in a robustness check to assess whether the results are sensitive to alternative restatement classifications.
+
+```{r restatement type}
+# In this chunk we are checking which types of restatements appear in the data. The first table shows the number of each restatement type by year for 2005–2010
+
+restatement %>%
+  mutate(yr = year(as.Date(res_end_date))) %>%
+  filter(yr %in% 2005:2010) %>%
+  count(yr, restatement_type) %>%
+  pivot_wider(names_from = restatement_type, values_from = n, values_fill = 0) %>%
+  arrange(yr) %>%
+  kable(booktabs = TRUE, 
+        caption = "Restatement Types by Fiscal Year (2005–2010)")
+```
+From 2005 to 2010, Table 1 presents the annual distribution of various restatement types. In 2007, there was a noticeable increase in the number of FIN 48 restatements, resulting in 2,311 observations. This was a notable trend, as compared to only 89 in 2006 and one in 2008. Likewise, in 2006, the concentration of SAB 108 restatements was significantly higher, encompassing 400 observations, but gradually decreased in subsequent years. This pattern suggests that the implementation of these accounting requirements contributed to a temporary increase in related restatement records, and it is consistent with the 2006 introduction of FIN 48 and SAB 108. On the other hand, financial restatements exhibit a gradual decline over the course of time, resulting in a decline from 1,753 observations in 2005 to 877 observations in 2010. Over the same period, Out of Period Adjustments exhibit an opposite trend, with an increase from 25 to 268 observations. The table provides a rationale for examining SAB 108 and FIN 48 separately in the robustness analysis and highlights the different time patterns across restatement categories.
+
+\newpage
+
+\FloatBarrier
+```{r}
+# The second table gives the frequency of each type across the full dataset.
+
+count(restatement, restatement_type) %>%
+  kable(booktabs = TRUE, 
+        caption = "Frequency of Restatement Types (Full Sample)") 
+```
+Table 2 summarizes the frequency of each category of restatement over the complete sample period. The largest category is financial restatements, with 19,286 observations, which account for roughly 74% of all records. Out of Period Adjustments are the second-largest category, with 3,931 observations (around 15%), followed by FIN 48 restatements with 2,413 observations (about 9%). The smallest category is SAB 108 restatements, with only 426 observations, accounting for about 2% of the total. Financial restatements make up the majority of the sample, indicating that it is appropriate to focus the main analysis on this category. In the robustness analysis, FIN 48 and SAB 108 records, which represent a relatively smaller proportion of the overall sample, are assessed separately to determine their effect on the main findings.
+
+\FloatBarrier
+
+```{r samp_table, results='asis'}
+# This chunk simply formats and displays the sample-selection counts prepared earlier. The thousands separator makes the figures easier to read in the report.
+
+
+kable(samp, format = "latex", booktabs = TRUE, 
+             format.args = list(big.mark = ","),
+             caption = "Sample selection", 
+             label = "samp") %>%
+  kable_styling(latex_options = c("hold_position"))
+
+```
+
+\newpage
+
+\FloatBarrier
+
+## 3.3 Variable definitions
+
+\renewcommand{\arraystretch}{1.3}
+
+| Variable | Definition | Source |
+|:--------------------|:----------------------------------------------------------------------|:----------------|
+| **Main independent variables** | | |
+| ICW count | Number of material weaknesses in the firm's SOX 404 report for the fiscal year (latest filing); capped at the 99th percentile of positive values | Audit Analytics |
+| Restatement magnitude | Absolute cumulative net income effect of restatements whose restated period ends in the fiscal year, divided by prior-year total assets; zero if no restatement; missing if a restatement has no dollar effect; capped at the 99th percentile of positive values | Audit Analytics, Compustat |
+| **Dependent variables** | | |
+| Absolute discretionary accruals ($\vert$DA$\vert$) | Absolute residual of the Modified Jones model (below), winsorized at 1% and 99% | Compustat |
+| Beneish M-score | Eight-variable model of Beneish (1999); higher values indicate a higher likelihood of manipulation | Compustat |
+| Forecast error | $\vert$Actual EPS $-$ mean forecast$\vert$ divided by share price | I/B/E/S, CRSP |
+| Forecast dispersion | Standard deviation of forecasts divided by share price | I/B/E/S, CRSP |
+| **Control variables** | | |
+| Log (Total assets) | Natural log of total assets | Compustat |
+| Leverage | (Long-term debt + debt in current liabilities) / total assets | Compustat |
+| Sales growth | (Sales$_t$ $-$ Sales$_{t-1}$) / Sales$_{t-1}$ | Compustat |
+| Big 4 | 1 if the SOX 404 auditor is PwC, EY, Deloitte, or KPMG | Audit Analytics |
+| Loss | 1 if income before extraordinary items is negative | Compustat |
+| Analyst coverage | Natural log of the number of forecasts in the consensus | I/B/E/S |
+
+\newpage
+
+Restatement magnitude captures the severity of a financial misstatement relative to firm size, with larger values indicating a larger correction to previously reported earnings. It is defined as
+
+$$\text{Restatement Magnitude}_{it} = \frac{\left|\text{Cumulative Net Income Effect of Restatement}_{it}\right|}{\text{Total Assets}_{i,t-1}}$$
+
+Discretionary accruals come from the Modified Jones model(Dechow et al., 1995; Jones, 1991), estimated separately for each 2-digit SIC industry and fiscal year (at least 20 firms), with the Jones inputs winsorized at 1% and 99%:
+
+$$\begin{aligned}
+\frac{TA_{it}}{A_{i,t-1}} &= \alpha_1\frac{1}{A_{i,t-1}} + \alpha_2\frac{\Delta Sales_{it}-\Delta AR_{it}}{A_{i,t-1}} + \alpha_3\frac{PPE_{it}}{A_{i,t-1}} + DA_{it}, \\
+TA_{it} &= IB_{it} - CFO_{it}.
+\end{aligned}$$
+
+Absolute discretionary accruals proxy for earnings management. They measure the part of total accruals not explained by changes in credit-adjusted sales and the level of PP&E. We take the absolute value because managers can manipulate earnings upward or downward, so larger values indicate lower earnings quality.
+
+The Beneish M-score is a complementary measure that combines eight financial ratios to assess the likelihood of earnings manipulation. Higher (less negative) values indicate a greater likelihood. DSRI, GMI, AQI, SGI, DEPI, SGAI, TATA and LVGI denote the days' sales in receivables, gross margin, asset quality, sales growth, depreciation, SG&A expense, total accruals to total assets and leverage measures, respectively.
+
+The M-score is
+$$
+\begin{aligned}
+{} & -4.84 + 0.920\,DSRI_{it} + 0.528\,GMI_{it} + 0.404\,AQI_{it} + 0.892\,SGI_{it} \\
+& + 0.115\,DEPI_{it} - 0.172\,SGAI_{it} + 4.679\,TATA_{it} - 0.327\,LVGI_{it}.
+\end{aligned}
+$$
+Its components follow Beneish (1999) and are built from Compustat items (receivables, sales, cost of goods sold, current assets, net PP&E, depreciation, SG&A, long-term debt, current liabilities, income, and operating cash flow), each winsorized at 1% and 99%. Component definitions are provided in Appendix A.
+
+\newpage
+
+## 3.4 Data cleaning
+
+- **Duplicates.** Audit Analytics can report several rows for one firm and fiscal year. We keep the latest SOX 404 filing per firm-year, and drop exact duplicate restatement rows before summing the net income effect within a firm-year. Only records of type "Restatement" are used.
+
+- **Fiscal years.** Fiscal years are derived from period-end dates using the Compustat rule (January to May year-ends belong to the previous year), so Audit Analytics, Compustat, and I/B/E/S use one definition.
+
+- **Missing values.** A restatement with no reported dollar effect is treated as missing, not zero. Lagged values are used only when the prior row is the previous fiscal year.
+
+- **Identifiers.** Compustat and Audit Analytics are matched by the 10-digit CIK. I/B/E/S is matched to CRSP by ticker and date, and CRSP to Compustat by the link table valid on the fiscal period end.
+
+- **Outliers.** Continuous variables are winsorized at 1% and 99%. Variables that are mostly zero (ICW count, restatement magnitude) are capped at the 99th percentile of their positive values only, so the zeros do not distort the cut-off.
+
+\FloatBarrier
+
+## 3.5 Empirical models
+
+For each outcome $Y_{it}$ (absolute DA, M-score, forecast error, dispersion) we estimate three models: (A) a baseline with ICW and restatement magnitude only, (B) the same with controls and industry and fiscal-year fixed effects, and (C) the non-linear model that adds the squared terms.
+
+$$\begin{aligned}
+Y_{it} &= \beta_0 + \beta_1 ICW_{it} + \beta_2 ICW_{it}^2 + \beta_3 RestMag_{it} + \beta_4 RestMag_{it}^2 \\
+&\quad + \gamma' Controls_{it} + Industry_j + Year_t + \varepsilon_{it}
+\end{aligned}$$
+
+Controls are log total assets, leverage, sales growth, and a Big 4 indicator. The M-score models omit sales growth because it is part of the M-score. The analyst models add a loss indicator and analyst coverage. Standard errors are clustered by firm, because the same firm appears in many years.
+
+\newpage
+
+# 4. Results
+
+## 4.1 Descriptive statistics and trends
+
+\FloatBarrier
+
+```{r desc, results='asis'}
+# Here we are selecting the variables used in the descriptive-statistics section and asking stargazer to summarise them. The table reports the number of observations, mean, standard deviation, quartiles, and median for each variable.
+
+desc_vars <- c("abs_da", "m_score", "forecast_error", "dispersion", "icw_count", "rest_mag",
+               "log_at", "leverage", "sales_growth", "big4", "loss", "ln_numest")
+stargazer(as.data.frame(select(panel, all_of(desc_vars))), type = "latex", header = FALSE,
+          no.space = TRUE, font.size = "small", digits = 3,
+          summary.stat = c("n", "mean", "sd", "p25", "median", "p75"),
+          title = "Descriptive statistics (SOX 404 sample, fiscal 2005-2024)",
+          covariate.labels = c("Absolute DA", "Beneish M-score", "Forecast error", "Forecast dispersion",
+                               "ICW count", "Restatement magnitude", "Log (Total assets)", "Leverage",
+                               "Sales growth", "Big 4", "Loss", "Analyst coverage (log)"))
+```
+Table 4 reports descriptive statistics for the SOX 404 sample over fiscal 2005–2024. The number of observations ranges from 50,296 to 75,220 because of differences in data availability, particularly for the analyst forecast variables.
+
+The test variables have a strong skewness towards zero. The mean ICW count is 0.312, and the 75th percentile is 0. This means that material weaknesses take place only in a small share of firm-year observations. Restatement magnitude is also rather small on average (0.002) and quartiles are close to zero. 
+
+The distribution of mean absolute discretionary accruals (0.113) is right-skewed, as it exceeds the median value of 0.055. Both forecast error and forecast dispersion follow a comparable pattern. The typical observation is not flagged as a likely manipulator since the median M-score of −2.644 is below the threshold of −1.78.
+
+Additionally, for the control variables, 56.7% of firm-years have a Big 4 auditor, and 44.6% report a loss. On average, leverage amounts to 0.277. The median sales growth of 6.2% is well below the mean of 19.8%, indicating some observations with exceptionally high growth.
+
+```{r trend_fun}
+# This chunk defines a plotting function that we reuse for all three trend figures. It draws the yearly values as a line with points, then highlights and labels the highest and lowest observations.
+
+# Keeping the plotting instructions in one function means the figures share the same style and are easier to update consistently.
+
+# trend plot function (using ggplot)
+trend_plot <- function(df, y, ylab, title, digits = 3) {
+  pts <- bind_rows(
+    slice_max(df, .data[[y]], n = 1, with_ties = FALSE),
+    slice_min(df, .data[[y]], n = 1, with_ties = FALSE)
+  ) %>%
+    mutate(label = sprintf(paste0("%.", digits, "f"), .data[[y]]), vj = c(-1.4, 2.4))
+
+  ggplot(df, aes(x = fyear, y = .data[[y]])) +
+    geom_line(color = "blue", linewidth = 0.8) +
+    geom_point(size = 1.5, color = "blue") +
+    geom_point(data = pts, shape = 21, size = 5, stroke = 0.8, color = "black") +
+    geom_text(data = pts, aes(label = label, vjust = vj), size = 4) +
+    scale_x_continuous(breaks = seq(2005, 2024, 2)) +
+    scale_y_continuous(expand = expansion(mult = 0.15)) +
+    labs(title = title, x = "Fiscal year", y = ylab) +
+    theme_minimal() +
+    theme(plot.title = element_text(hjust = 0.5, size = 12, face = "bold"))
+}
+```
+
+
+```{r}
+# Here we are collapsing the firm-level data into yearly averages and percentages. For each fiscal year, we calculate the average ICW count, the share of firms with at least one weakness, the average restatement magnitude among restating firm-years, and the share of firm-years with a restatement.
+
+# This creates the year-by-year summary that feeds into the trend charts.
+
+trend <- panel %>%
+  summarise(
+    avg_icw = mean(icw_count, na.rm = TRUE),
+    pct_icw = 100 * mean(icw_count > 0, na.rm = TRUE),
+    avg_mag = mean(rest_mag[rest_mag > 0], na.rm = TRUE),
+    pct_rest = 100 * mean(rest_flag),
+    .by = fyear
+  ) %>%
+  arrange(fyear)
+```
+
+```{r plot1, fig.height=3.6}
+# This call uses the plotting function to show how the average number of material weaknesses changes over time among SOX 404 firms.
+
+trend_plot(trend, "avg_icw", "Average number of material weaknesses",
+           "Plot 1: Internal Control Weaknesses (SOX 404 firms)")
+```
+
+The average number of material weaknesses showed a decrease from around 0.34 in 2005 to an average of 0.194 at its lowest point around 2010 and then a steady increase. The period following 2020 sees a sharp increase, reaching a peak of 0.521. The initial decrease is consistent with the introduction of the first version of SOX 404 and the AS5 amendment in 2007 that reduced the compliance requirements for small filers. Changes in the makeup of SOX 404 filers or more scrutiny in subsequent years could be the cause of the later increase.
+
+```{r plot2, fig.height=3.6}
+# This call plots the average restatement magnitude for firm-years with a restatement.
+
+trend_plot(trend, "avg_mag", "Average restatement magnitude",
+           "Plot 2: Restatement Magnitude (restating firm-years only)", digits = 4)
+```
+
+Plot 2 shows that, among restating firm-years, average restatement magnitude fluctuates substantially over time. It reaches a low of 0.0312 around 2013 and a peak of 0.1576 around 2020. The elevated values in 2009–2010 follow the financial crisis, and large spikes may be driven by a small number of high-magnitude restatements in particular years.
+
+```{r plot3, fig.height=3.6}
+# This call plots the percentage of firm-years that have a restatement in each year.
+
+# Looking at the percentage, rather than just the raw number of cases, makes the yearly pattern easier to compare across a sample whose size may change over time.
+
+trend_plot(trend, "pct_rest", "Percent of firm-years with a restatement",
+           "Plot 3: Share of Firm-Years with a Restatement", digits = 2)
+```
+
+Plot 3 shows that the percentage of firm-years with a restatement generally declined from 12.0% in 2005 to about 5% in recent years. Restatements therefore became less frequent, this downward trend is consistent with improved financial reporting quality over time and the maturation of the SOX 404 regime. However, because the composition of SOX 404 filers changes over time, these patterns are descriptive rather than causal.
+
+\newpage
+
+\FloatBarrier
+
+## 4.2 ICW, restatements, and earnings management
+
+***Research Question 1 & 2: Are ICW and restatement magnitude associated with more earnings management, and are the relationships non-linear?***
+
+We use absolute discretionary accruals as the main measure, because weak controls can push accruals either up or down, and the two directions cancel in signed DA. Signed DA is used as a robustness check.
+
+```{r da_models}
+# Here we are estimating three versions of the absolute discretionary-accrual model. The first is a simple baseline, the second adds the firm controls and industry and year fixed effects, and the third also includes squared ICW and restatement terms.
+
+da_1 <- lm(abs_da ~ icw_count + rest_mag, data = da_data)
+da_2 <- lm(abs_da ~ icw_count + rest_mag + log_at + leverage + sales_growth + big4 +
+             factor(sic2) + factor(fyear), data = da_data)
+da_3 <- lm(abs_da ~ icw_count + icw_sq + rest_mag + rest_sq + log_at + leverage + sales_growth + big4 +
+             factor(sic2) + factor(fyear), data = da_data)
+```
+
+```{r da_table, results='asis'}
+cat("\\renewcommand{\\arraystretch}{0.9}\n")
+
+stargazer(
+  da_1, da_2, da_3,
+  type = "latex", header = FALSE, no.space = TRUE, font.size = "small",
+  column.sep.width = "2pt",
+  title = "ICW, Restatements, and Absolute Discretionary Accruals",
+  dep.var.labels = "Absolute discretionary accruals",
+  se = list(cl_se(da_1, da_data), cl_se(da_2, da_data), cl_se(da_3, da_data)),
+  order = c("^icw_count$", "^icw_sq$", "^rest_mag$", "^rest_sq$",
+            "^log_at$", "^leverage$", "^sales_growth$", "^big4$"),
+  covariate.labels = c(
+    "ICW count", "ICW count squared",
+    "Restatement magnitude", "Restatement magnitude squared",
+    "Log (Total assets)", "Leverage", "Sales growth", "Big 4 auditor"
+  ),
+  omit = c("factor\\(sic2\\)", "factor\\(fyear\\)"),
+  add.lines = list(
+    c("Industry FE", "No", "Yes", "Yes"),
+    c("Year FE", "No", "Yes", "Yes")
+  ),
+  keep.stat = c("n", "rsq", "adj.rsq"),
+  notes = c(
+    "Standard errors clustered by firm in parentheses."
+  ),
+  digits = 3
+)
+cat("\\renewcommand{\\arraystretch}{1}\n")
+```
+Table 5 examines the association between internal control weaknesses, restatement magnitude, and absolute discretionary accruals. In the baseline specification (column 1), both ICW count and restatement magnitude are positively and significantly related to absolute discretionary accruals. A one-unit increase in the number of material weaknesses is associated with a 0.033 increase in absolute DA, while a one-unit increase in restatement magnitude is associated with a 0.323 increase; both coefficients are significant at the 1% level.
+
+After controlling for firm size, leverage, sales growth, Big 4 auditor, and industry and year fixed effects (column 2), the coefficients remain positive and significant, though smaller in magnitude (0.016 for ICW count and 0.256 for restatement magnitude). The adjusted R² rises substantially from 0.046 to 0.246, indicating that the control variables and fixed effects explain a meaningful portion of the variation in absolute discretionary accruals.
+
+Column 3 introduces squared terms to allow for non-linearity. The linear ICW count coefficient stays positive and significant, while the squared term is negative and significant (−0.003), consistent with a diminishing marginal effect at higher levels of internal control weaknesses. The restatement magnitude squared term is negative but statistically insignificant. Overall, the results support the hypothesis that firms with more material weaknesses or larger restatements exhibit higher absolute discretionary accruals.
+
+The above Table 5 provides the main statistical evidence for Research Questions 1 and 2. Columns 1 and 2 test the linear association between ICW count, restatement magnitude, and absolute discretionary accruals, while column 3 examines whether the relationships are non-linear. To assess the practical importance of these results, The below Table 6 translates the coefficients from the preferred specification (Model 2) into economic magnitudes. Table 7 further interprets the squared terms by reporting the implied turning points and comparing them with the range of values observed in the sample. Together, the three tables evaluate both the statistical significance and the economic relevance of the hypothesized relationships.
+
+\FloatBarrier
+
+```{r da_econ}
+# Here we are putting the discretionary-accrual coefficients into more interpretable terms. The first model estimates how much absolute DA changes when ICW count or restatement magnitude increases by one standard deviation, and expresses that change relative to mean absolute DA.
+
+es <- tibble(
+  Effect = c("+1 s.d. ICW count", "+1 s.d. restatement magnitude"),
+  `Change in absolute DA` = c(
+    unname(coef(da_2)["icw_count"]) * sd(da_data$icw_count),
+    unname(coef(da_2)["rest_mag"]) * sd(da_data$rest_mag)
+  )
+) %>%
+  mutate(`Percent of mean absolute DA` = 100 * `Change in absolute DA` / mean(da_data$abs_da))
+
+kable(es, digits = 3, booktabs = TRUE, caption = "Economic significance (model B)")
+```
+
+Table 6 translates the coefficients from Model 2 into more interpretable economic magnitudes. Holding other factors constant, a one-standard-deviation increase in ICW count is associated with a 0.015 increase in absolute discretionary accruals. A one-standard-deviation increase in restatement magnitude is associated with a 0.010 increase in absolute DA, or roughly 9.8% of the mean. Both associations are economically meaningful, with a larger one for ICW count.
+
+\newpage
+
+\FloatBarrier
+
+```{r}
+# The second model calculates the turning point implied by each squared-term model and compares it with the largest value in the sample. That helps us judge whether the curve’s turning point is actually within the observed data range.
+
+tp <- tibble(
+  Variable = c("ICW count", "Restatement magnitude"),
+  `Turning point` = unname(c(
+    -coef(da_3)["icw_count"] / (2 * coef(da_3)["icw_sq"]),
+    -coef(da_3)["rest_mag"] / (2 * coef(da_3)["rest_sq"])
+  )),
+  `Sample maximum` = c(max(da_data$icw_count), max(da_data$rest_mag))
+)
+kable(tp, digits = 3, booktabs = TRUE, caption = "Turning points of the quadratic terms (model C)")
+```
+
+Table 7 reports the turning points implied by the squared terms in Model 3 and compares them with the maximum values observed in the sample. For ICW count, the turning point is approximately 5.0, which lies within the observed range (sample maximum = 9). This indicates that the positive association between ICW count and absolute discretionary accruals diminishes after roughly five material weaknesses, and an inverted U-shaped relationship. For restatement magnitude, the implied turning point (3.116) exceeds the sample maximum (1.786), and the squared term is insignificant. There is therefore no evidence of a turning point within the observed range.
+
+Overall, the absolute discretionary accrual results support H1. ICW count is positively associated with absolute discretionary accruals, and the significant negative squared term indicates a non-linear relationship, with an estimated turning point of about five weaknesses. H2 is only partially supported. Restatement magnitude is positively associated with absolute discretionary accruals, but its squared term is insignificant, providing no evidence of the predicted non-linearity.
+
+\newpage
+
+\FloatBarrier
+
+## 4.3 Beneish M-score
+
+The M-score complements accrual-based measures by estimating the likelihood of manipulation from financial ratios. We develop baseline and control models but avoid a squared-term model for the M-score as the restatement-squared term isn’t reliably identified with the limited number of large restatements.
+
+```{r ms_models}
+ms_1 <- lm(m_score ~ icw_count + rest_mag, data = ms_data)
+ms_2 <- lm(m_score ~ icw_count + rest_mag + log_at + leverage + big4 +
+             factor(sic2) + factor(fyear), data = ms_data)
+```
+
+```{r ms_table, results='asis'}
+stargazer(
+  ms_1, ms_2,
+  type = "latex", header = FALSE, no.space = TRUE, font.size = "small",
+  title = "ICW, Restatements, and the Beneish M-score",
+  dep.var.labels = "Beneish M-score",
+  se = list(cl_se(ms_1, ms_data), cl_se(ms_2, ms_data)),
+  order = c("^icw_count$", "^rest_mag$", "^log_at$", "^leverage$", "^big4$"),
+  covariate.labels = c(
+    "ICW count", "Restatement magnitude",
+    "Log (Total assets)", "Leverage", "Big 4 auditor"
+  ),
+  omit = c("factor\\(sic2\\)", "factor\\(fyear\\)"),
+  add.lines = list(
+    c("Industry FE", "No", "Yes"),
+    c("Year FE", "No", "Yes")
+  ),
+  keep.stat = c("n", "rsq", "adj.rsq", "f"),
+  notes = c(
+    "Standard errors clustered by firm in parentheses."
+  ),
+  digits = 3
+)
+```
+
+Table 8 reports regression of the Beneish M-Score against independent variables including ICW and Restatements.
+
+Deviating from the hypothesis H1 and the results using absolute discretionary accruals in section 4.2,the coefficient on ICW count here is negative rather than positive for both without controls ($-0.098$, $p < 0.01$)  and with controls and fixed effects($-0.038$, $p < 0.01$).
+
+One reason for the difference is that M-score is an index estimated based on multiple ratios and accounting components including sales growth,asset quality and depreciation rather than a pure measure of discretionary accruals.Non-manipulation shifts such as rapid growth of thriving firms and merger and acquisition (M&A) cases could trigger either false positives or false negatives in the ratios and distort the M-score association with internal weakness count.
+
+Meanwhile, restatement magnitude is positive ($0.111$ and $0.335$) but statistically insignificant ($p > 0.10$) with M-score.We fail to reject the null hypothesis that restatement magnitude is unrelated to M-Score.
+
+Overall,the M-score results do not support H1 due to the opposite coefficient and H2 due to the statistical insignificance.
+\newpage
+
+\FloatBarrier
+
+## 4.4 Analyst forecast properties
+
+***Research Question 3: Are ICW and restatement magnitude associated with less accurate and more dispersed analyst forecasts?***
+
+
+```{r af_models}
+fe_1 <- lm(forecast_error ~ icw_count + rest_mag, data = af_data)
+fe_2 <- lm(forecast_error ~ icw_count + rest_mag + log_at + leverage + sales_growth + big4 + loss + ln_numest +
+             factor(sic2) + factor(fyear), data = af_data)
+fe_3 <- lm(forecast_error ~ icw_count + icw_sq + rest_mag + rest_sq + log_at + leverage + sales_growth + big4 +
+             loss + ln_numest + factor(sic2) + factor(fyear), data = af_data)
+
+fd_1 <- lm(dispersion ~ icw_count + rest_mag, data = af_data)
+fd_2 <- lm(dispersion ~ icw_count + rest_mag + log_at + leverage + sales_growth + big4 + loss + ln_numest +
+             factor(sic2) + factor(fyear), data = af_data)
+fd_3 <- lm(dispersion ~ icw_count + icw_sq + rest_mag + rest_sq + log_at + leverage + sales_growth + big4 +
+             loss + ln_numest + factor(sic2) + factor(fyear), data = af_data)
+```
+
+```{r af_table, results='asis'}
+cat("\\renewcommand{\\arraystretch}{0.9}\n")
+
+stargazer(
+  fe_1, fe_2, fe_3,
+  type = "latex", header = FALSE, no.space = TRUE, font.size = "small",
+  column.sep.width = "2pt",
+  title = "ICW, Restatements, and Analyst Forecast Error",
+  dep.var.labels = "Forecast error",
+  se = list(cl_se(fe_1, af_data), cl_se(fe_2, af_data), cl_se(fe_3, af_data)),
+  order = c("^icw_count$", "^icw_sq$", "^rest_mag$", "^rest_sq$",
+            "^log_at$", "^leverage$", "^sales_growth$", "^big4$",
+            "^loss$", "^ln_numest$"),
+  covariate.labels = c(
+    "ICW count", "ICW count squared",
+    "Restatement magnitude", "Restatement magnitude squared",
+    "Log (Total assets)", "Leverage", "Sales growth", "Big 4 auditor",
+    "Loss", "Analyst coverage (log)"
+  ),
+  omit = c("factor\\(sic2\\)", "factor\\(fyear\\)"),
+  add.lines = list(
+    c("Industry FE", "No", "Yes", "Yes"),
+    c("Year FE", "No", "Yes", "Yes")
+  ),
+  keep.stat = c("n", "rsq", "adj.rsq"),
+  notes = c(
+    "Standard errors clustered by firm in parentheses."
+  ),
+  digits = 3
+)
+
+cat("\\renewcommand{\\arraystretch}{1}\n")
+```
+Table 9 tests whether weak controls and larger restatements is associated with less accurate analysts' earnings forecasts  (larger forecast error).
+
+Regarding **forecast error(Table 9)**,H3 is supported linearly and H4 is not supported.ICW count is positively related to forecast error and significantly associated with forecast error in both the baseline model($0.012$, $p < 0.01$) and models with control variables and fixed effects ($0.007$, $p < 0.01$),as well as the squared term ($0.009$, $p < 0.01$).The ICW squared term with a coefficient of $-0.0004$ and no stars is statistically insignificant,showing no clear non-linear curve.For restatement magnitude, both the linear and squared terms are statistically insignificant across all columns,implying no significant linear relationship with forecast error.Hence,H4 is not supported for forecast error.We fail to reject the null hypothesis that restatement magnitude is unrelated to forecast error.
+
+\newpage
+
+\FloatBarrier
+
+```{r, results='asis'}
+cat("\\renewcommand{\\arraystretch}{0.9}\n")
+stargazer(
+  fd_1, fd_2, fd_3,
+  type = "latex", header = FALSE, no.space = TRUE, font.size = "small",
+  title = "ICW, Restatements, and Analyst Forecast Dispersion",
+  column.sep.width = "2pt",
+  dep.var.labels = "Forecast dispersion",
+  se = list(cl_se(fd_1, af_data), cl_se(fd_2, af_data), cl_se(fd_3, af_data)),
+  order = c("^icw_count$", "^icw_sq$", "^rest_mag$", "^rest_sq$",
+            "^log_at$", "^leverage$", "^sales_growth$", "^big4$",
+            "^loss$", "^ln_numest$"),
+  covariate.labels = c(
+    "ICW count", "ICW count squared",
+    "Restatement magnitude", "Restatement magnitude squared",
+    "Log (Total assets)", "Leverage", "Sales growth", "Big 4 auditor",
+    "Loss", "Analyst coverage (log)"
+  ),
+  omit = c("factor\\(sic2\\)", "factor\\(fyear\\)"),
+  add.lines = list(
+    c("Industry FE", "No", "Yes", "Yes"),
+    c("Year FE", "No", "Yes", "Yes")
+  ),
+  keep.stat = c("n", "rsq", "adj.rsq"),
+  notes = c(
+    "Standard errors clustered by firm in parentheses."
+  ),
+  digits = 3
+)
+cat("\\renewcommand{\\arraystretch}{1}\n")
+```
+  
+Table 10 tests whether weak controls and larger restatements are associated with more spread out (higher forecast dispersion).
+
+Regarding **forecast dispersion (Table 10)**, H3 is supported linearly while H4 is not supported.ICW count is positively related to forecast dispersion and significantly associated with forecast dispersion in both the baseline model($0.005$, $p < 0.01$) and models with control variables and fixed effects ($0.003$, $p < 0.01$),as well as the squared term ($0.002$, $p < 0.05$).However, the squared ICW term ($0.0001$) is statistically insignificant, suggesting that there is no evidence of a non-linear effect.For restatement magnitude,neither the linear term nor the squared term is statistically significant in any specification, meaning that H4 is not supported.We fail to reject the null hypothesis that restatement magnitude si unrelated to forecast dispersion.
+
+\newpage
+
+\FloatBarrier
+
+## 4.5 Robustness checks
+
+We re-estimate the main model (B) with (1) signed discretionary accruals, (2) the 2008-2009 financial crisis years removed, (3) an indicator for any restatement in place of the restatement magnitude, and (4)expanded definition of restatements including FIN 48 and SAB 108 restatements alongside standard financial restatements.
+
+```{r rb_models}
+da_nocrisis <- filter(da_data, !fyear %in% 2008:2009)
+
+rb_1 <- lm(da ~ icw_count + rest_mag + log_at + leverage + sales_growth + big4 +
+             factor(sic2) + factor(fyear), data = da_data)
+rb_2 <- lm(abs_da ~ icw_count + rest_mag + log_at + leverage + sales_growth + big4 +
+             factor(sic2) + factor(fyear), data = da_nocrisis)
+rb_3 <- lm(abs_da ~ icw_count + rest_flag + log_at + leverage + sales_growth + big4 +
+             factor(sic2) + factor(fyear), data = da_data)
+rb_4 <- lm(abs_da ~ icw_count + rest_mag_all + log_at + leverage + sales_growth + big4 +
+             factor(sic2) + factor(fyear), data = da_data)
+```
+
+```{r rb_table, results='asis'}
+cat("\\renewcommand{\\arraystretch}{0.9}\n")
+stargazer(
+  rb_1, rb_2, rb_3, rb_4,
+  type = "latex", header = FALSE, no.space = TRUE, font.size = "small",
+  column.sep.width = "0pt",
+  title = "Robustness Checks",
+  dep.var.labels = c("Signed DA", "Abs. DA"),
+  column.labels = c("Baseline","Excl. 08--09","Binary
+                    rest.","\\shortstack{Incl.FIN 48\\\\\\& SAB 108}"),
+  se = list(
+    cl_se(rb_1, da_data),
+    cl_se(rb_2, da_nocrisis),
+    cl_se(rb_3, da_data),
+    cl_se(rb_4, da_data)
+  ),
+  order = c("^icw_count$", "^rest_mag$", "^rest_flag$", "^rest_mag_all$",
+            "^log_at$", "^leverage$", "^sales_growth$", "^big4$"),
+  covariate.labels = c(
+    "ICW count", "Restatement magnitude", "Any restatement (0/1)",
+    "Restatement magnitude (incl. FIN 48, SAB 108)",
+    "Log (Total assets)", "Leverage", "Sales growth", "Big 4 auditor"
+  ),
+  omit = c("factor\\(sic2\\)", "factor\\(fyear\\)"),
+  add.lines = list(
+    c("Industry FE", "Yes", "Yes", "Yes","Yes"),
+    c("Year FE", "Yes", "Yes", "Yes","Yes")
+  ),
+  keep.stat = c("n", "rsq", "adj.rsq"),
+  notes = c(
+    "Standard errors clustered by firm in parentheses."
+  ),
+  digits = 3
+)
+cat("\\renewcommand{\\arraystretch}{1}\n")
+
+```
+
+Table 11 presents four sensitivity tests confirming that the baseline results in Section 4.2 are robust to alternative variable definitions, macroeconomic shocks, and sample classifications.
+
+Column 1 replaces absolute discretionary accruals with signed discretionary accruals. The coefficients on ICW count (-$0.011, p < 0.01) and restatement magnitude (-$0.252, p < 0.01) are both significantly negative. This may indicate that weak internal controls and restatements are mainly linked to income-decreasing accrual adjustments like asset write-downs, loss recognition or error reversals.This highlights the need for unsigned absolute accruals to accurately reflect the full extent of earnings distortions as positive and negative accruals could have canceled each other out.
+
+Column 2 excludes the 2008–2009 financial crisis years to ensure that severe macroeconomic distress does not drive the results. The coefficients on ICW count ($0.016$, p < 0.01) and restatement magnitude ($0.295$, p < 0.01) remain alignment with the full-sample estimates in Table 5 demonstrating that the findings are robust across normal economic periods.
+
+Column 3 replaces the continuous restatement magnitude variable with a dummy indicator for any financial restatement. The ICW count remains positively associated to and statistically significant with lower accrual quality (0.016, p < 0.01) while the restatement dummy is statistically insignificant (0.004). This difference suggests that the magnitude of misstatement rather than simply the occurrence of a restatement (including minor technical revisions) is responsible for the effect.
+
+Column 4 extends the restatement definition to include FIN 48 and SAB 108 restatements alongside standard financial restatements.  Both the ICW count of $0.016$ and the broader restatement magnitude measure of $0.368$ remain positive and highly significant at $p < 0.01$. This confirms that the main conclusions are unaffected by alternative restatement classifications.
+
+\newpage
+
+\FloatBarrier
+
+## 4.6 Summary across outcomes
+
+```{r summary_tab}
+grab <- function(m, data, term, outcome, hyp) {
+  b <- unname(coef(m)[term])
+  s <- unname(cl_se(m, data)[term])
+  tibble(
+    Hypothesis = hyp, Outcome = outcome, Term = term,
+    Estimate = b, `Std. error` = s, `p-value` = 2 * pnorm(-abs(b / s))
+  )
+}
+
+summ <- bind_rows(
+  grab(da_2, da_data, "icw_count", "Absolute DA", "H1 (linear)"),
+  grab(da_3, da_data, "icw_sq", "Absolute DA", "H1 (squared)"),
+  grab(da_2, da_data, "rest_mag", "Absolute DA", "H2 (linear)"),
+  grab(da_3, da_data, "rest_sq", "Absolute DA", "H2 (squared)"),
+  grab(ms_2, ms_data, "icw_count", "M-score", "H1 (linear)"),
+  grab(ms_2, ms_data, "rest_mag", "M-score", "H2 (linear)"),
+  grab(fe_2, af_data, "icw_count", "Forecast error", "H3 (linear)"),
+  grab(fe_3, af_data, "icw_sq", "Forecast error", "H3 (squared)"),
+  grab(fe_2, af_data, "rest_mag", "Forecast error", "H4 (linear)"),
+  grab(fe_3, af_data, "rest_sq", "Forecast error", "H4 (squared)"),
+  grab(fd_2, af_data, "icw_count", "Dispersion", "H3 (linear)"),
+  grab(fd_3, af_data, "icw_sq", "Dispersion", "H3 (squared)"),
+  grab(fd_2, af_data, "rest_mag", "Dispersion", "H4 (linear)"),
+  grab(fd_3, af_data, "rest_sq", "Dispersion", "H4 (squared)")
+) %>%
+  mutate(`Significant at 5%` = if_else(`p-value` < 0.05, "Yes", "No"))
+
+kable(summ, digits = 4, booktabs = TRUE, caption = "Summary of results across hypotheses")
+```
+
+Table 12 consolidates the hypothesis tests for all four dependent variables using the regressions with control variables and fixed effects.
+
+- **H1:** ICW count is positively associated with absolute discretionary accruals (and with the Beneish M-score), and the relationship is non-linear.
+H1 is partially supported. The ICW count is positively related to absolute discretionary accruals ($p < 0.0001$) and the significant negative squared term ($p < 0.0001$) suggests a diminishing marginal effect. However, the M-score component of H1 is rejected.  This is because the ICW count is significantly negatively associated with the M-score, contrary to the predicted result. 
+
+- **H2:** Restatement magnitude is positively associated with absolute discretionary accruals (and with the Beneish M-score), and the relationship is non-linear.
+H2 is also partially supported. Restatement magnitude is positively and linearly associated with absolute discretionary accruals ($p < 0.0001$). However, the squared term is insignificant ($p = 0.403$) so non-linearity is not supported and there is no significant association with the M-score.
+
+- **H3:** ICW count is positively associated with forecast error and forecast dispersion, non-linearly. 
+H3 is partially supported. The ICW count significantly increases both forecast error and forecast dispersion ($p < 0.0001$). However the squared terms are insignificant indicating a linear rather than non-linear relationship.
+
+- **H4:** Restatement magnitude is positively associated with forecast error and forecast dispersion, non-linearly.
+H4 is rejected. Restatement magnitude shows no significant linear or non-linear association with either forecast error or dispersion.
+
+\newpage
+
+# 5. Conclusion
+
+This study investigates the relationships between material internal control weaknesses (ICWs), restatement magnitude, earnings management and analyst forecast properties for U.S. SOX 404 firms from 2005 to 2024.  Using data from Audit Analytics, Compustat, CRSP and I/B/E/S, three key findings are discovered. 
+
+Firstly, the number of ICWs is significantly and positively related to absolute discretionary accruals, though the impact diminishes after about five weaknesses.  Signed accrual tests suggest that ICWs are generally associated with income-reducing accruals. 
+
+Secondly, restatement magnitude is positively and linearly related with absolute discretionary accruals. A binary restatement indicator shows no effect indicating that the severity of misstatement is more important than its occurrence.However neither ICW count nor restatement magnitude positively predicts earnings manipulation as measured by the Beneish M-score. 
+
+Thirdly, ICWs significantly increase both analyst forecast error and dispersion, whereas restatement magnitude has no significant impact on these properties.
+
+To conclude,our findings illustrate 2 different reporting risks, where ICWs reflect ongoing control weaknesses associated with potential current-period accrual-based earnings management and analysts’ forecasting difficulty while restatements represent discrete, backward-looking corrections associated with larger discretionary accruals but not analyst forecast. The negative M-score and income-decreasing signed accruals may indicate that ICW-related distortions are more consistent with unintentional inaccuracies in conservative reporting rather than deliberate earnings manipulation that could be detected by ratio analysis models like the M-score. 
+Besides,early weaknesses carry the largest marginal accrual impact as the mean ICW count is low and most affected firms are below the turning point. A one-standard-deviation increase in ICW count raises absolute accruals by about 14.5% of their mean, compared to 9.8% for restatement magnitude(Table 6). 
+For investors, auditors, and regulators, ICW disclosure is a more timely warning signal of accrual reliability and forecasting risk than restatement history, though these results are associations, not causal effects.
+
+# 6. Limitations and Further Research
+
+- **Measurement:** The Modified Jones specification is the basis for discretionary accruals, which are estimations which may contain measurement error. Restatement magnitude uses only the net income effect and is missing for restatements with no reported dollar amount. Restated data for restated years are reported by Compustat, which may conceal manipulation in the initial files.
+
+- **Sample:** Only non-financial, non-utility companies with a SOX 404 report and assets of at least $1 million in the previous year are included in the sample. The findings might not apply to banks, very small businesses, or businesses outside of the United States.
+
+- **Endogeneity:** Weak controls make a company different from others (for instance, in terms of complexity, growth, and distress), and these characteristics can also increase accruals and forecast difficulty. We report associations, not causal effects.
+
+- **Analyst data:** The forecast sample is smaller because firms need at least two analysts and a matched price and link.
+
+The research could be further extended in several directions. One possibility is to examine real earnings management as an additional outcome variable alongside discretionary accruals. Another is to distinguish between accelerated and non-accelerated filers, or to study whether the remediation of material weaknesses reduces subsequent earnings management and forecast difficulty. Further work could also investigate the role of auditor changes and audit fees, or examine the market reaction to ICW disclosures and restatement announcements using daily stock returns. Finally, exploring whether the presence of an internal control weakness predicts future weaknesses or restatements would provide additional insight into the persistence of control problems.
+
+\newpage
+
+\FloatBarrier
+
+# 7. References
+
+Ashbaugh-Skaife, H., Collins, D. W., Kinney, W. R., & LaFond, R. (2008). The effect of SOX internal control deficiencies and their remediation on accrual quality. *The Accounting Review, 83*(1), 217-250.
+
+Beneish, M. D. (1999). The detection of earnings manipulation. *Financial Analysts Journal, 55*(5), 24-36.
+
+Chan, K. C., Farrell, B., & Lee, P. (2008). Earnings management of firms reporting material internal control weaknesses under Section 404 of the Sarbanes-Oxley Act. *Auditing: A Journal of Practice & Theory, 27*(2), 161-179.
+
+Dechow, P. M., Sloan, R. G., & Sweeney, A. P. (1995). Detecting earnings management. *The Accounting Review, 70*(2), 193-225.
+
+Doyle, J., Ge, W., & McVay, S. (2007). Accruals quality and internal control over financial reporting. *The Accounting Review, 82*(5), 1141-1170.
+
+Jones, J. J. (1991). Earnings management during import relief investigations. *Journal of Accounting Research, 29*(2), 193-228.
+
+Wharton Research Data Services (WRDS). Audit Analytics, Compustat, CRSP, and I/B/E/S databases. University of Pennsylvania. https://wrds-www.wharton.upenn.edu
+
+\newpage
+
+# 8. Appendix A: Beneish M-score components {-}
+
+All variables are for firm $i$; the subscript $i$ is omitted for brevity.
+$Rec$ is receivables, $COGS$ is cost of goods sold, $CA$ is current assets,
+$PPE$ is net property, plant and equipment, $TA$ is total assets, $Dep$ is
+depreciation, $SGA$ is selling, general and administrative expense, $LTD$ is
+long-term debt, $CL$ is current liabilities, $IB$ is income before
+extraordinary items, and $CFO$ is operating cash flow.
+
+$$
+\begin{aligned}
+DSRI_t &= \frac{Rec_t / Sales_t}{Rec_{t-1} / Sales_{t-1}} \\[8pt]
+GMI_t &= \frac{(Sales_{t-1} - COGS_{t-1}) / Sales_{t-1}}{(Sales_t - COGS_t) / Sales_t} \\[8pt]
+AQI_t &= \frac{1 - (CA_t + PPE_t) / TA_t}{1 - (CA_{t-1} + PPE_{t-1}) / TA_{t-1}} \\[8pt]
+SGI_t &= \frac{Sales_t}{Sales_{t-1}} \\[8pt]
+DEPI_t &= \frac{Dep_{t-1} / (Dep_{t-1} + PPE_{t-1})}{Dep_t / (Dep_t + PPE_t)} \\[8pt]
+SGAI_t &= \frac{SGA_t / Sales_t}{SGA_{t-1} / Sales_{t-1}} \\[8pt]
+TATA_t &= \frac{IB_t - CFO_t}{TA_t} \\[8pt]
+LVGI_t &= \frac{(LTD_t + CL_t) / TA_t}{(LTD_{t-1} + CL_{t-1}) / TA_{t-1}}
+\end{aligned}
+$$
